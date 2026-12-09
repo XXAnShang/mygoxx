@@ -1,0 +1,6 @@
+{
+  "name": "RestGuard",
+  "identifier": "dev.local.restguard",
+  "version": "0.1.0",
+  "out": "build"
+}
