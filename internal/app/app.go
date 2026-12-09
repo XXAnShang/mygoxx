@@ -458,6 +458,11 @@ func (a *App) BeginBreak() {
 
 	mygo.RunOnMain(a.openOverlays)
 
+	// The window has nothing left to show once the break screen covers the
+	// desktop, and a window nobody can click only clutters the taskbar, so
+	// it is tucked into the tray for the length of the break.
+	mygo.RunOnMain(a.tuckWindow)
+
 	if strict {
 		err := guard.Engage(guard.Options{
 			EscapeHold:     time.Duration(a.cfg.EscapeHoldSeconds) * time.Second,
@@ -608,6 +613,24 @@ func (a *App) HideWindow() {
 		if w := v.(*mygo.Window); w != nil && !w.IsDestroyed() {
 			w.Hide()
 		}
+	}
+}
+
+// tuckWindow puts the window into the tray as a break opens. The break
+// screen covers every display, so the window has nothing left to show and no
+// way to be clicked, and it stays there afterwards: the app is a tray
+// resident, and the tray icon brings the window back when it is wanted.
+func (a *App) tuckWindow() {
+	v := a.win.Load()
+	if v == nil {
+		return
+	}
+	w, _ := v.(*mygo.Window)
+	if w == nil || w.IsDestroyed() {
+		return
+	}
+	if w.IsVisible() {
+		w.Hide()
 	}
 }
 
