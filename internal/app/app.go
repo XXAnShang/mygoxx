@@ -55,6 +55,14 @@ const (
 	dayEndMinute = 18*60 + 30
 )
 
+// The break lengths the first automatic start of the day works with: the
+// morning auto-start takes 8 minutes, and once that break is over the
+// next start drops to 4 minutes for the rest of the day.
+const (
+	morningBreakSeconds = 8 * 60
+	nextBreakSeconds    = 4 * 60
+)
+
 // App is the whole application: the cycle, the windows it opens, and the
 // settings it remembers.
 type App struct {
@@ -84,11 +92,20 @@ type App struct {
 	// not start the cycle twice.
 	lastAuto string
 
-	// locked is the session being locked, which stops the clock: a break
-	// cannot be waited out behind the lock screen, and focus time does not
-	// count while nobody is there.
+	// autoDay is the day whose first scheduled auto-start has already
+	// fired. That start takes the longer morning break; every later start
+	// that day takes the shorter one.
+	autoDay string
+	// morningBreak is set while the break after the day's first
+	// auto-start has yet to end; ending it switches to 4 minutes for the
+	// rest of the day.
+	morningBreak bool
+
+	// locked is the session being locked. The clock runs regardless: the
+	// countdown is wall time, and locking the screen neither pauses it nor
+	// buys a way past a break. This only tells the tick to leave the break
+	// screens alone while nobody can see them.
 	locked      bool
-	lockedSince time.Time
 	lockChecked time.Time
 
 	sig      atomic.Value // string
@@ -151,29 +168,29 @@ const (
 	actEndBreak
 	actStop
 	actStartWork
+	actStartMorningWork
 )
 
 // decide reads the state and the clock and says what the tick should do.
 // The caller holds the lock. It calls nothing outside the app's own state, so
 // the working-day and auto-start rules can be tested against the clock alone.
 func (a *App) decide(now time.Time) int {
-	// While the machine is locked the clock stands still: nothing expires,
-	// so neither a break nor a focus period runs out behind the lock
-	// screen. watchSession puts the time back on return.
-	if !a.locked {
-		switch {
-		case a.phase == Working && !now.Before(a.end):
-			// Outside the working day — which includes Sunday — a period
-			// that has run out stops instead of turning into a break. A
-			// machine that slept through the evening wakes to an idle app,
-			// not to a lock screen.
-			if !inWorkDay(now) {
-				return actStop
-			}
-			return actBeginBreak
-		case a.phase == Breaking && !now.Before(a.end):
-			return actEndBreak
+	// The clock runs on wall time, lock screen included: a period or a
+	// break that ran out while the machine was locked has still run out,
+	// and the tick acts on it — the break screen simply waits behind the
+	// lock until the session comes back.
+	switch {
+	case a.phase == Working && !now.Before(a.end):
+		// Outside the working day — which includes Sunday — a period
+		// that has run out stops instead of turning into a break. A
+		// machine that slept through the evening wakes to an idle app,
+		// not to a lock screen.
+		if !inWorkDay(now) {
+			return actStop
 		}
+		return actBeginBreak
+	case a.phase == Breaking && !now.Before(a.end):
+		return actEndBreak
 	}
 
 	// Sunday, and the hours outside 8:30–12:00 / 13:30–18:30: a focus
@@ -191,6 +208,14 @@ func (a *App) decide(now time.Time) int {
 		fire := now.Format("2006-01-02") + "/" + strconv.Itoa(minute)
 		if (minute == a.cfg.AutoTime1 || minute == a.cfg.AutoTime2) && a.lastAuto != fire {
 			a.lastAuto = fire
+			today := now.Format("2006-01-02")
+			// Only the morning session opens with the long break; an
+			// afternoon trigger — including the first one after a restart
+			// past noon — stays on the ordinary break.
+			if a.autoDay != today && minute < morningEnd {
+				a.autoDay = today
+				return actStartMorningWork
+			}
 			return actStartWork
 		}
 	}
@@ -235,7 +260,10 @@ func (a *App) tick() {
 		a.Stop()
 		return
 	case actStartWork:
-		a.startWork()
+		a.startLaterAutoWork()
+		return
+	case actStartMorningWork:
+		a.startMorningWork()
 		return
 	}
 
@@ -255,10 +283,9 @@ func (a *App) tick() {
 	}
 }
 
-// watchSession follows the session lock, twice a second. While the machine
-// is locked the clock is frozen; on the way back the end of the period is
-// pushed out by however long the lock lasted, so a break keeps exactly the
-// time it had left and a lock screen buys no way past it.
+// watchSession follows the session lock, twice a second. The clock itself
+// does not care — it is wall time — but a break screen opened behind the
+// lock screen has to be brought back in front when the session returns.
 func (a *App) watchSession(now time.Time) {
 	if now.Sub(a.lockChecked) < 500*time.Millisecond {
 		return
@@ -268,22 +295,12 @@ func (a *App) watchSession(now time.Time) {
 
 	a.mu.Lock()
 	was := a.locked
-	switch {
-	case locked && !was:
-		a.locked = true
-		a.lockedSince = now
-	case !locked && was:
-		a.locked = false
-		if d := now.Sub(a.lockedSince); d > 0 && (a.phase == Working || a.phase == Breaking) {
-			a.end = a.end.Add(d)
-		}
-		a.lockedSince = time.Time{}
-	}
+	a.locked = locked
 	a.mu.Unlock()
 
 	if was && !locked {
 		// Back from the lock screen: a break in progress goes in front
-		// again with the time it had left.
+		// again, with whatever time it has left.
 		a.raiseOverlays()
 	}
 }
@@ -292,7 +309,7 @@ func (a *App) watchSession(now time.Time) {
 // runs. A gap of more than a few seconds is the machine having slept, which
 // is not focus time. The caller holds the lock.
 func (a *App) accrue(now time.Time) {
-	if a.phase == Working && !a.locked {
+	if a.phase == Working {
 		if d := now.Sub(a.lastTick); d > 0 && d < 3*time.Second {
 			a.focus += d
 		}
@@ -328,12 +345,7 @@ func (a *App) sigLocked(now time.Time) string {
 func (a *App) leftLocked(now time.Time) time.Duration {
 	switch a.phase {
 	case Working, Breaking:
-		// A locked session shows the countdown it had when the lock came.
-		from := now
-		if a.locked {
-			from = a.lockedSince
-		}
-		d := a.end.Sub(from)
+		d := a.end.Sub(now)
 		if d < 0 {
 			return 0
 		}
@@ -392,6 +404,63 @@ func (a *App) startWork() {
 	a.invalidateMain()
 }
 
+// startMorningWork begins the day's first auto-started period with the
+// longer break armed.
+func (a *App) startMorningWork() {
+	a.mu.Lock()
+	changed := a.useMorningBreakLocked()
+	a.phase = Working
+	a.end = time.Now().Add(a.workDur())
+	a.mu.Unlock()
+	if changed {
+		_ = a.cfg.Save()
+	}
+	a.invalidateMain()
+}
+
+// startLaterAutoWork begins a later auto-start of the same day, which uses
+// the short break even when the morning break has not happened yet.
+func (a *App) startLaterAutoWork() {
+	a.mu.Lock()
+	shortened := a.shortenAfterMorningLocked()
+	a.phase = Working
+	a.end = time.Now().Add(a.workDur())
+	a.mu.Unlock()
+	if shortened {
+		_ = a.cfg.Save()
+	}
+	a.invalidateMain()
+}
+
+// useMorningBreakLocked switches to the long morning break and arms the one
+// switch to the short break after it. It reports whether the config value
+// changed. The caller holds the lock and saves the config after unlocking.
+func (a *App) useMorningBreakLocked() bool {
+	a.morningBreak = true
+	if a.cfg.BreakSeconds == morningBreakSeconds {
+		return false
+	}
+	a.cfg.BreakSeconds = morningBreakSeconds
+	return true
+}
+
+// shortenAfterMorningLocked switches to the 4-minute break once the morning
+// break is over. That is the last automatic change of the day: later starts
+// leave the value, and any manual edit after it, alone. It reports whether
+// the config value changed. The caller holds the lock and saves the config
+// after unlocking.
+func (a *App) shortenAfterMorningLocked() bool {
+	if !a.morningBreak {
+		return false
+	}
+	a.morningBreak = false
+	if a.cfg.BreakSeconds == nextBreakSeconds {
+		return false
+	}
+	a.cfg.BreakSeconds = nextBreakSeconds
+	return true
+}
+
 // TogglePause pauses a running period, or resumes a paused one.
 func (a *App) TogglePause() {
 	a.mu.Lock()
@@ -418,10 +487,17 @@ func (a *App) TogglePause() {
 func (a *App) Stop() {
 	a.mu.Lock()
 	wasBreaking := a.phase == Breaking
+	shortened := false
+	if wasBreaking {
+		shortened = a.shortenAfterMorningLocked()
+	}
 	a.phase = Idle
 	a.left = 0
 	a.mu.Unlock()
 
+	if shortened {
+		_ = a.cfg.Save()
+	}
 	if wasBreaking {
 		guard.Disengage()
 		mygo.RunOnMain(a.closeOverlays)
@@ -444,9 +520,13 @@ func (a *App) BeginBreak() {
 	// Someone who left the desk does not need a break enforced at them.
 	if idleSkip > 0 && mygo.Power.IdleTime() > time.Duration(idleSkip)*time.Second {
 		a.mu.Lock()
+		shortened := a.shortenAfterMorningLocked()
 		a.phase = Working
 		a.end = time.Now().Add(a.workDur())
 		a.mu.Unlock()
+		if shortened {
+			_ = a.cfg.Save()
+		}
 		a.invalidateMain()
 		return
 	}
@@ -506,6 +586,7 @@ func (a *App) finishBreak(aborted bool) {
 		a.round++
 		go a.saveStats()
 	}
+	shortened := a.shortenAfterMorningLocked()
 	// A break that ends outside the working day leaves the app idle: the
 	// keyboard is free again, and nothing starts counting again.
 	if inWorkDay(time.Now()) {
@@ -517,6 +598,9 @@ func (a *App) finishBreak(aborted bool) {
 	}
 	a.mu.Unlock()
 
+	if shortened {
+		_ = a.cfg.Save()
+	}
 	a.invalidateMain()
 }
 
@@ -562,34 +646,46 @@ func (a *App) SetAutoStart(on bool) {
 
 // SetTiming stores the chosen work and break lengths.
 func (a *App) SetTiming(workMinutes, breakSeconds int) {
-	oldWork := a.cfg.WorkMinutes
-	changed := false
-	if a.cfg.WorkMinutes != workMinutes {
-		a.cfg.WorkMinutes = workMinutes
-		changed = true
-	}
-	if a.cfg.BreakSeconds != breakSeconds {
-		a.cfg.BreakSeconds = breakSeconds
-		changed = true
-	}
+	a.mu.Lock()
+	changed := a.setTimingLocked(workMinutes, breakSeconds, time.Now())
+	a.mu.Unlock()
 	if !changed {
 		return
 	}
 	_ = a.cfg.Save()
+	a.invalidateMain()
+}
 
-	a.mu.Lock()
-	// A run in progress keeps the time it has already put in, so retyping
-	// the length does not restart the countdown.
-	if a.phase == Working && oldWork != a.cfg.WorkMinutes {
-		elapsed := time.Duration(oldWork)*time.Minute - a.leftLocked(time.Now())
+// setTimingLocked applies the lengths the window reports. A run in progress
+// keeps the time it has already put in, so retyping the work length does not
+// restart the countdown. A manual break change during the morning stage
+// affects the upcoming break but does not cancel the one switch to 4 minutes
+// after it; once that switch has happened, later manual edits stay for the
+// rest of the day. The caller holds the lock and saves when changed.
+func (a *App) setTimingLocked(workMinutes, breakSeconds int, now time.Time) bool {
+	oldWork, oldBreak := a.cfg.WorkMinutes, a.cfg.BreakSeconds
+	changed := false
+	if oldWork != workMinutes {
+		a.cfg.WorkMinutes = workMinutes
+		changed = true
+	}
+	if oldBreak != breakSeconds {
+		a.cfg.BreakSeconds = breakSeconds
+		changed = true
+	}
+	if !changed {
+		return false
+	}
+
+	if a.phase == Working && oldWork != workMinutes {
+		elapsed := time.Duration(oldWork)*time.Minute - a.leftLocked(now)
 		remaining := a.workDur() - elapsed
 		if remaining < 0 {
 			remaining = 0
 		}
-		a.end = time.Now().Add(remaining)
+		a.end = now.Add(remaining)
 	}
-	a.mu.Unlock()
-	a.invalidateMain()
+	return true
 }
 
 // Quit releases the block before the process ends.

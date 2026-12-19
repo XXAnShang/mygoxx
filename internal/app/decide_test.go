@@ -76,8 +76,8 @@ func TestDecideAutoStartOnlyInsideTheDay(t *testing.T) {
 
 	a := testApp(Idle, time.Time{})
 	a.cfg.AutoStartWork = true
-	if got := a.decide(mon(9, 0)); got != actStartWork {
-		t.Errorf("Monday 09:00 auto-start = %d; want actStartWork(%d)", got, actStartWork)
+	if got := a.decide(mon(9, 0)); got != actStartMorningWork {
+		t.Errorf("Monday 09:00 auto-start = %d; want actStartMorningWork(%d)", got, actStartMorningWork)
 	}
 
 	// The same minute twice: the match fires once, not every 60 ms.
@@ -99,5 +99,119 @@ func TestDecideAutoStartOnlyInsideTheDay(t *testing.T) {
 	a.cfg.AutoStartWork = false
 	if got := a.decide(mon(9, 0)); got != actNone {
 		t.Errorf("Monday 09:00 with auto off = %d; want actNone(%d)", got, actNone)
+	}
+}
+
+func TestDecideAutoStartMorningThenLater(t *testing.T) {
+	mon := func(h, m int) time.Time { return clockAt(2026, 12, 7, h, m) }
+	tue := func(h, m int) time.Time { return clockAt(2026, 12, 8, h, m) }
+
+	a := testApp(Idle, time.Time{})
+	a.cfg.AutoStartWork = true
+
+	// The day's first auto-start gets the long morning break.
+	if got := a.decide(mon(9, 0)); got != actStartMorningWork {
+		t.Fatalf("Monday 09:00 auto-start = %d; want actStartMorningWork(%d)", got, actStartMorningWork)
+	}
+	if a.autoDay != "2026-12-07" {
+		t.Fatalf("autoDay = %q; want 2026-12-07", a.autoDay)
+	}
+
+	// A later auto-start the same day is the ordinary short-break start.
+	a.phase = Idle
+	if got := a.decide(mon(13, 30)); got != actStartWork {
+		t.Errorf("Monday 13:30 auto-start = %d; want actStartWork(%d)", got, actStartWork)
+	}
+
+	// The next day's first auto-start is a morning one again.
+	a.phase = Idle
+	if got := a.decide(tue(9, 0)); got != actStartMorningWork {
+		t.Errorf("Tuesday 09:00 auto-start = %d; want actStartMorningWork(%d)", got, actStartMorningWork)
+	}
+
+	// Restarted past noon: the 13:30 auto-start is not a morning one, so
+	// it never takes the long break even when no morning auto has run.
+	b := testApp(Idle, time.Time{})
+	b.cfg.AutoStartWork = true
+	if got := b.decide(mon(13, 30)); got != actStartWork {
+		t.Errorf("Monday 13:30 after restart = %d; want actStartWork(%d)", got, actStartWork)
+	}
+}
+
+func TestMorningBreakSwitchesToShort(t *testing.T) {
+	a := &App{cfg: config.Default()}
+
+	if !a.useMorningBreakLocked() || a.cfg.BreakSeconds != 8*60 || !a.morningBreak {
+		t.Fatalf("morning break = %d, armed %v; want 480, true", a.cfg.BreakSeconds, a.morningBreak)
+	}
+	// Calling it again on a config already at 8 minutes has nothing to save.
+	if a.useMorningBreakLocked() {
+		t.Fatal("8-minute break reported a change")
+	}
+
+	if !a.shortenAfterMorningLocked() || a.cfg.BreakSeconds != 4*60 || a.morningBreak {
+		t.Fatalf("after morning break = %d, armed %v; want 240, false", a.cfg.BreakSeconds, a.morningBreak)
+	}
+	// Once at 4 minutes, the automatic rule is done.
+	if a.shortenAfterMorningLocked() {
+		t.Fatal("shorten ran twice")
+	}
+	a.cfg.BreakSeconds = 180
+	if a.shortenAfterMorningLocked() || a.cfg.BreakSeconds != 180 {
+		t.Fatalf("later start changed break to %d; want 180", a.cfg.BreakSeconds)
+	}
+}
+
+func TestManualBreakChangeStillGetsShortSwitch(t *testing.T) {
+	now := clockAt(2026, 12, 7, 9, 5)
+	a := &App{cfg: config.Default(), phase: Working, end: now.Add(50 * time.Minute)}
+	a.useMorningBreakLocked()
+
+	// Typing 6 minutes during the morning stage changes the upcoming break,
+	// but does not cancel the automatic switch to 4 after it.
+	if !a.setTimingLocked(50, 6*60, now) {
+		t.Fatal("break change reported no change")
+	}
+	if a.cfg.BreakSeconds != 6*60 || !a.morningBreak {
+		t.Fatalf("manual break = %d, armed %v; want 360, true", a.cfg.BreakSeconds, a.morningBreak)
+	}
+	if !a.shortenAfterMorningLocked() || a.cfg.BreakSeconds != 4*60 || a.morningBreak {
+		t.Fatalf("after first break = %d, armed %v; want 240, false", a.cfg.BreakSeconds, a.morningBreak)
+	}
+	// The day stays at 4 minutes; the old 6 does not return.
+	if a.shortenAfterMorningLocked() || a.cfg.BreakSeconds != 4*60 {
+		t.Fatalf("later break = %d; want 240", a.cfg.BreakSeconds)
+	}
+	// A manual edit after the rule finished stays for the rest of the day.
+	if !a.setTimingLocked(50, 5*60, now) || a.cfg.BreakSeconds != 5*60 {
+		t.Fatalf("manual edit after rule = %d; want 300", a.cfg.BreakSeconds)
+	}
+	if a.shortenAfterMorningLocked() || a.cfg.BreakSeconds != 5*60 {
+		t.Fatalf("rule changed after manual edit: %d; want 300", a.cfg.BreakSeconds)
+	}
+
+	// Changing only the work length leaves the pending morning rule alone.
+	b := &App{cfg: config.Default(), phase: Working, end: now.Add(50 * time.Minute)}
+	b.useMorningBreakLocked()
+	if changed := b.setTimingLocked(45, 8*60, now); !changed || !b.morningBreak {
+		t.Fatalf("work change cleared morning rule: changed %v, armed %v", changed, b.morningBreak)
+	}
+}
+
+func TestDecideLockedClockStillRuns(t *testing.T) {
+	mon := func(h, m int) time.Time { return clockAt(2026, 12, 7, h, m) }
+
+	// Locking the screen does not stop the clock: an expired focus period
+	// still begins its break, and an expired break still ends.
+	a := testApp(Working, mon(10, 30))
+	a.locked = true
+	if got := a.decide(mon(10, 31)); got != actBeginBreak {
+		t.Errorf("locked, period expired = %d; want actBeginBreak(%d)", got, actBeginBreak)
+	}
+
+	a = testApp(Breaking, mon(10, 30))
+	a.locked = true
+	if got := a.decide(mon(10, 33)); got != actEndBreak {
+		t.Errorf("locked, break expired = %d; want actEndBreak(%d)", got, actEndBreak)
 	}
 }
