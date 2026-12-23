@@ -11,20 +11,20 @@ func TestRollDay(t *testing.T) {
 	before := time.Date(2026, 11, 19, 23, 59, 0, 0, time.Local)
 	after := time.Date(2026, 11, 20, 0, 0, 1, 0, time.Local)
 
-	a := &App{day: before.Format("2006-01-02"), today: 4, focus: 90 * time.Minute}
+	a := &App{day: before.Format("2006-01-02"), today: 4, focus: 90 * time.Minute, firstStage: firstDone}
 
 	if a.rollDay(before) {
 		t.Fatal("same day rolled over")
 	}
-	if a.today != 4 || a.focus != 90*time.Minute {
-		t.Fatalf("same day cleared the tally: %d, %v", a.today, a.focus)
+	if a.today != 4 || a.focus != 90*time.Minute || a.firstStage != firstDone {
+		t.Fatalf("same day cleared the tally: %d, %v, stage %d", a.today, a.focus, a.firstStage)
 	}
 
 	if !a.rollDay(after) {
 		t.Fatal("midnight did not roll over")
 	}
-	if a.today != 0 || a.focus != 0 {
-		t.Fatalf("tally survived midnight: %d, %v", a.today, a.focus)
+	if a.today != 0 || a.focus != 0 || a.firstStage != firstNew {
+		t.Fatalf("tally survived midnight: %d, %v, stage %d", a.today, a.focus, a.firstStage)
 	}
 	if a.day != "2026-11-20" {
 		t.Fatalf("day is %q", a.day)

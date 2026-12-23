@@ -14,6 +14,10 @@ type stats struct {
 	Day          string `json:"day"`
 	Done         int    `json:"done"`
 	FocusSeconds int    `json:"focusSeconds"`
+	// FirstStage keeps the day's first-round progress across restarts, so
+	// an interruption before the first break ends still gets the switch
+	// to 4 minutes afterwards. Older files without it fall back to Done.
+	FirstStage int `json:"firstStage,omitempty"`
 }
 
 func statsFile() string { return filepath.Join(config.Dir(), "stats.json") }
@@ -27,10 +31,17 @@ func (a *App) loadStats() {
 
 	a.mu.Lock()
 	a.day = time.Now().Format("2006-01-02")
+	a.firstStage = firstNew
 	if s.Day == a.day {
 		a.today = s.Done
 		a.focus = time.Duration(s.FocusSeconds) * time.Second
 		a.savedMinute = int(a.focus / time.Minute)
+		switch {
+		case s.Done > 0 || s.FirstStage >= int(firstDone):
+			a.firstStage = firstDone
+		case s.FirstStage == int(firstPending):
+			a.firstStage = firstPending
+		}
 	}
 	a.mu.Unlock()
 }
@@ -38,10 +49,15 @@ func (a *App) loadStats() {
 // saveStats writes today's tally. It is called off the main thread.
 func (a *App) saveStats() {
 	a.mu.Lock()
+	stage := a.firstStage
+	if a.today > 0 {
+		stage = firstDone
+	}
 	s := stats{
 		Day:          time.Now().Format("2006-01-02"),
 		Done:         a.today,
 		FocusSeconds: int(a.focus.Seconds()),
+		FirstStage:   int(stage),
 	}
 	a.mu.Unlock()
 

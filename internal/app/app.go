@@ -63,6 +63,18 @@ const (
 	nextBreakSeconds    = 4 * 60
 )
 
+// firstStage follows the day's first round: the break after the first
+// automatic start is 8 minutes, the break that follows it is 4 minutes, and
+// after that the day's break length is left alone. The stage is kept with
+// the tally so a restart in the middle of the first round does not lose it.
+type firstStage int
+
+const (
+	firstNew     firstStage = iota // no automatic first start yet today
+	firstPending                   // first round started; its break has not ended
+	firstDone                      // first break ended; the rule is finished
+)
+
 // App is the whole application: the cycle, the windows it opens, and the
 // settings it remembers.
 type App struct {
@@ -92,14 +104,10 @@ type App struct {
 	// not start the cycle twice.
 	lastAuto string
 
-	// autoDay is the day whose first scheduled auto-start has already
-	// fired. That start takes the longer morning break; every later start
-	// that day takes the shorter one.
-	autoDay string
-	// morningBreak is set while the break after the day's first
-	// auto-start has yet to end; ending it switches to 4 minutes for the
-	// rest of the day.
-	morningBreak bool
+	// firstStage follows today's first round. It is persisted with the
+	// tally so an unexpected interruption or restart does not lose the
+	// fact that the day's first break is still due.
+	firstStage firstStage
 
 	// locked is the session being locked. The clock runs regardless: the
 	// countdown is wall time, and locking the screen neither pauses it nor
@@ -208,12 +216,11 @@ func (a *App) decide(now time.Time) int {
 		fire := now.Format("2006-01-02") + "/" + strconv.Itoa(minute)
 		if (minute == a.cfg.AutoTime1 || minute == a.cfg.AutoTime2) && a.lastAuto != fire {
 			a.lastAuto = fire
-			today := now.Format("2006-01-02")
-			// Only the morning session opens with the long break; an
-			// afternoon trigger — including the first one after a restart
-			// past noon — stays on the ordinary break.
-			if a.autoDay != today && minute < morningEnd {
-				a.autoDay = today
+			// The first round of the day opens with the longer break. It
+			// is recognised by the day's break count, not by "first
+			// auto-start of the morning", so an interrupted first round
+			// still gets the rule when it is started again.
+			if a.firstRoundLocked() {
 				return actStartMorningWork
 			}
 			return actStartWork
@@ -331,6 +338,7 @@ func (a *App) rollDay(now time.Time) bool {
 	}
 	a.today = 0
 	a.focus = 0
+	a.firstStage = firstNew
 	return true
 }
 
@@ -395,74 +403,104 @@ func (a *App) Snapshot() Snapshot {
 // StartWork starts a work period from the top.
 func (a *App) StartWork() { a.startWork() }
 
-// startWork begins the period.
+// startWork begins the period. If the day's first round has not begun yet,
+// starting it manually counts as that first round too: its current break
+// length is kept, and the first break ending still switches to 4 minutes.
 func (a *App) startWork() {
 	a.mu.Lock()
+	statsChanged := a.markFirstPendingLocked()
 	a.phase = Working
 	a.end = time.Now().Add(a.workDur())
 	a.mu.Unlock()
+	if statsChanged {
+		a.saveStats()
+	}
 	a.invalidateMain()
 }
 
+// firstRoundLocked reports whether the day's first round is still under
+// way: no completed break is recorded and the first break has not ended yet.
+// The caller holds the lock.
+func (a *App) firstRoundLocked() bool {
+	return a.today == 0 && a.firstStage != firstDone
+}
+
 // startMorningWork begins the day's first auto-started period with the
-// longer break armed.
+// longer break. If the first round was interrupted after its break length
+// had already been chosen, the current value is kept so a manual edit made
+// before the interruption is not overwritten.
 func (a *App) startMorningWork() {
 	a.mu.Lock()
-	changed := a.useMorningBreakLocked()
+	cfgChanged, statsChanged := a.beginFirstRoundLocked()
 	a.phase = Working
 	a.end = time.Now().Add(a.workDur())
 	a.mu.Unlock()
-	if changed {
+	if cfgChanged {
 		_ = a.cfg.Save()
+	}
+	if statsChanged {
+		a.saveStats()
 	}
 	a.invalidateMain()
 }
 
 // startLaterAutoWork begins a later auto-start of the same day, which uses
-// the short break even when the morning break has not happened yet.
+// the ordinary break.
 func (a *App) startLaterAutoWork() {
 	a.mu.Lock()
-	shortened := a.shortenAfterMorningLocked()
 	a.phase = Working
 	a.end = time.Now().Add(a.workDur())
 	a.mu.Unlock()
-	if shortened {
-		_ = a.cfg.Save()
-	}
 	a.invalidateMain()
 }
 
-// useMorningBreakLocked switches to the long morning break and arms the one
-// switch to the short break after it. It reports whether the config value
-// changed. The caller holds the lock and saves the config after unlocking.
-func (a *App) useMorningBreakLocked() bool {
-	a.morningBreak = true
-	if a.cfg.BreakSeconds == morningBreakSeconds {
+// markFirstPendingLocked starts the day's first round when it has not
+// begun yet. It reports whether the tally changed. The caller holds the
+// lock and saves the tally after unlocking.
+func (a *App) markFirstPendingLocked() bool {
+	if a.today != 0 || a.firstStage != firstNew {
 		return false
 	}
-	a.cfg.BreakSeconds = morningBreakSeconds
+	a.firstStage = firstPending
 	return true
 }
 
-// shortenAfterMorningLocked switches to the 4-minute break once the morning
-// break is over. That is the last automatic change of the day: later starts
-// leave the value, and any manual edit after it, alone. It reports whether
-// the config value changed. The caller holds the lock and saves the config
-// after unlocking.
-func (a *App) shortenAfterMorningLocked() bool {
-	if !a.morningBreak {
-		return false
+// beginFirstRoundLocked starts the day's first auto-started round: it marks
+// the round as pending and switches to the longer break. The caller holds
+// the lock and saves each changed file after unlocking.
+func (a *App) beginFirstRoundLocked() (cfgChanged, statsChanged bool) {
+	statsChanged = a.markFirstPendingLocked()
+	if !statsChanged {
+		return false, false
 	}
-	a.morningBreak = false
-	if a.cfg.BreakSeconds == nextBreakSeconds {
-		return false
+	if a.cfg.BreakSeconds != morningBreakSeconds {
+		a.cfg.BreakSeconds = morningBreakSeconds
+		cfgChanged = true
 	}
-	a.cfg.BreakSeconds = nextBreakSeconds
-	return true
+	return cfgChanged, statsChanged
+}
+
+// endFirstRoundLocked closes the day's first round when its break ends and
+// switches the break length to 4 minutes for the rest of the day. A
+// completed, aborted, stopped or skipped first break all end the round. It
+// reports whether the config and the tally changed. The caller holds the
+// lock and saves each changed file after unlocking.
+func (a *App) endFirstRoundLocked() (cfgChanged, statsChanged bool) {
+	if a.firstStage != firstPending {
+		return false, false
+	}
+	a.firstStage = firstDone
+	statsChanged = true
+	if a.cfg.BreakSeconds != nextBreakSeconds {
+		a.cfg.BreakSeconds = nextBreakSeconds
+		cfgChanged = true
+	}
+	return cfgChanged, statsChanged
 }
 
 // TogglePause pauses a running period, or resumes a paused one.
 func (a *App) TogglePause() {
+	statsChanged := false
 	a.mu.Lock()
 	switch a.phase {
 	case Working:
@@ -475,10 +513,14 @@ func (a *App) TogglePause() {
 		a.phase = Working
 		a.end = time.Now().Add(a.left)
 	case Idle:
+		statsChanged = a.markFirstPendingLocked()
 		a.phase = Working
 		a.end = time.Now().Add(a.workDur())
 	}
 	a.mu.Unlock()
+	if statsChanged {
+		a.saveStats()
+	}
 	a.invalidateMain()
 }
 
@@ -487,16 +529,19 @@ func (a *App) TogglePause() {
 func (a *App) Stop() {
 	a.mu.Lock()
 	wasBreaking := a.phase == Breaking
-	shortened := false
+	cfgChanged, statsChanged := false, false
 	if wasBreaking {
-		shortened = a.shortenAfterMorningLocked()
+		cfgChanged, statsChanged = a.endFirstRoundLocked()
 	}
 	a.phase = Idle
 	a.left = 0
 	a.mu.Unlock()
 
-	if shortened {
+	if cfgChanged {
 		_ = a.cfg.Save()
+	}
+	if statsChanged {
+		go a.saveStats()
 	}
 	if wasBreaking {
 		guard.Disengage()
@@ -520,12 +565,15 @@ func (a *App) BeginBreak() {
 	// Someone who left the desk does not need a break enforced at them.
 	if idleSkip > 0 && mygo.Power.IdleTime() > time.Duration(idleSkip)*time.Second {
 		a.mu.Lock()
-		shortened := a.shortenAfterMorningLocked()
+		cfgChanged, statsChanged := a.endFirstRoundLocked()
 		a.phase = Working
 		a.end = time.Now().Add(a.workDur())
 		a.mu.Unlock()
-		if shortened {
+		if cfgChanged {
 			_ = a.cfg.Save()
+		}
+		if statsChanged {
+			go a.saveStats()
 		}
 		a.invalidateMain()
 		return
@@ -581,12 +629,16 @@ func (a *App) finishBreak(aborted bool) {
 	guard.RestoreForeground()
 
 	a.mu.Lock()
+	statsChanged := false
 	if !aborted {
 		a.today++
 		a.round++
-		go a.saveStats()
+		statsChanged = true
 	}
-	shortened := a.shortenAfterMorningLocked()
+	cfgChanged, firstChanged := a.endFirstRoundLocked()
+	if firstChanged {
+		statsChanged = true
+	}
 	// A break that ends outside the working day leaves the app idle: the
 	// keyboard is free again, and nothing starts counting again.
 	if inWorkDay(time.Now()) {
@@ -598,7 +650,10 @@ func (a *App) finishBreak(aborted bool) {
 	}
 	a.mu.Unlock()
 
-	if shortened {
+	if statsChanged {
+		go a.saveStats()
+	}
+	if cfgChanged {
 		_ = a.cfg.Save()
 	}
 	a.invalidateMain()
@@ -658,10 +713,10 @@ func (a *App) SetTiming(workMinutes, breakSeconds int) {
 
 // setTimingLocked applies the lengths the window reports. A run in progress
 // keeps the time it has already put in, so retyping the work length does not
-// restart the countdown. A manual break change during the morning stage
-// affects the upcoming break but does not cancel the one switch to 4 minutes
-// after it; once that switch has happened, later manual edits stay for the
-// rest of the day. The caller holds the lock and saves when changed.
+// restart the countdown. A manual change during the day's first round affects
+// the upcoming break but does not cancel the one switch to 4 minutes after
+// it; once that switch has happened, later manual edits stay for the rest of
+// the day. The caller holds the lock and saves when changed.
 func (a *App) setTimingLocked(workMinutes, breakSeconds int, now time.Time) bool {
 	oldWork, oldBreak := a.cfg.WorkMinutes, a.cfg.BreakSeconds
 	changed := false
