@@ -2,6 +2,13 @@
 
 Windows 桌面强制休息工具：按设定时长专注与强制全屏休息，休息期间接管屏幕并屏蔽键鼠。
 
+## 下载
+
+- 到 [Releases](https://github.com/XXAnShang/mygoxx/releases) 页面下载最新版 `RestGuard.exe`。
+- 固定直链（始终指向最新版）：`https://github.com/XXAnShang/mygoxx/releases/latest/download/RestGuard.exe`
+- SHA-256：`e0bac9df6d4d36a37c2b43ab76885d6dd5df3f7f516c011db53e717fff389ffe`
+- 发布版为 Windows 10/11 64 位单文件绿色版，下载后双击即可运行，无需安装。
+
 ## 功能特性
 
 - **专注与休息计时**：工作时长默认 50 分钟（1–480 分钟，步长 5），休息时长默认 3 分钟（1–60 分钟，步长 1），运行中改工作时长不会重置已走进度。
